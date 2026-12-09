@@ -11,6 +11,19 @@
     "default": true,
     "hint": "开启后，将在签到结果中默认显示森空岛昵称，否则显示QQ昵称"
   },
+  "sign_message_style": {
+    "description": "签到消息样式",
+    "type": "string",
+    "options": ["详细", "紧凑"],
+    "default": "详细",
+    "hint": "详细：按游戏分组，每个角色分行显示；紧凑：每个角色一行。适用于自动签到私信及私聊命令回执。"
+  },
+  "show_game_uid": {
+    "description": "显示角色 UID",
+    "type": "bool",
+    "default": true,
+    "hint": "在私聊回执中显示每个明日方舟账号和每个终末地角色的游戏 UID；关闭后仅隐藏 UID，群聊统计不展示 UID。"
+  },
   "auto_sign_hour": {
     "description": "自动签到时间（小时）",
     "type": "int",

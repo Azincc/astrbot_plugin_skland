@@ -12,6 +12,8 @@ Config (AstrBot plugin config):
 - auto_sign_enabled: 自动签到开关
 - auto_sign_hour: 自动签到时间（小时，0-23）
 - show_player_name: 显示玩家昵称（否则显示QQ昵称）
+- sign_message_style: 私聊签到回执样式（详细 / 紧凑）
+- show_game_uid: 在私聊回执中显示每个角色的游戏 UID
 - auto_sign_delay: 签到延时
 - max_users: 最大用户数量
 """
@@ -27,12 +29,13 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.star.config import put_config
 import asyncio, random
 
-from .skland_api import SklandAPI
+from .sign_report import format_sign_report
+from .skland_api import SignInResult, SklandAPI
 
 PLUGIN_NAME = "astrbot_plugin_skland"
 
 
-@register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.4.0")
+@register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.5.0")
 class SklandPlugin(Star):
     """森空岛签到插件"""
 
@@ -68,6 +71,20 @@ class SklandPlugin(Star):
         )
         put_config(
             namespace=PLUGIN_NAME,
+            name="签到消息样式",
+            key="sign_message_style",
+            value="详细",
+            description="私聊回执使用详细（按游戏分组）或紧凑（每个角色一行）排版"
+        )
+        put_config(
+            namespace=PLUGIN_NAME,
+            name="显示角色 UID",
+            key="show_game_uid",
+            value=True,
+            description="在私聊回执中显示每个游戏角色的 UID，不影响群聊统计"
+        )
+        put_config(
+            namespace=PLUGIN_NAME,
             name="自动签到的延迟",
             key="auto_sign_delay",
             value=10,
@@ -87,6 +104,8 @@ class SklandPlugin(Star):
             "auto_sign_enabled": self.config.get("auto_sign_enabled", True),
             "auto_sign_hour": self.config.get("auto_sign_hour", 1),
             "show_player_name": self.config.get("show_player_name", True),
+            "sign_message_style": self.config.get("sign_message_style", "详细"),
+            "show_game_uid": self.config.get("show_game_uid", True),
             "auto_sign_delay": self.config.get("auto_sign_delay", 10),
             "max_users": self.config.get("max_users", 10),
         }
@@ -159,13 +178,13 @@ class SklandPlugin(Star):
 
                 # 更新签到状态
                 for r in results:
-                    if r.game == "明日方舟" and self._is_signed_today(r):
+                    if r.game == "明日方舟" and r.signed_today:
                         user_data.setdefault("last_sign", {})["arknights"] = datetime.now().strftime("%Y-%m-%d")
-                    elif r.game == "终末地" and self._is_signed_today(r):
+                    elif r.game == "终末地" and r.signed_today:
                         user_data.setdefault("last_sign", {})["endfield"] = datetime.now().strftime("%Y-%m-%d")
 
                 # 构建消息
-                message = f"🎮 森空岛自动签到结果\n\n{self._format_sign_status(results, nickname)}"
+                message = self._format_sign_status(results, user_data.get("last_username", ""))
                 await self._send_private_message(user_id, user_data, message)
                 users[user_id] = user_data
                 logger.info(f"用户 {user_id} ({nickname}) 自动签到完成")
@@ -193,25 +212,16 @@ class SklandPlugin(Star):
 
     # ==================== Helpers ====================
 
-    def _is_signed_today(self, result) -> bool:
-        if result.success:
-            return True
-        error = result.error.lower() if result.error else ""
-        return any(k in error for k in ["已签到", "请勿重复", "重复签到", "already", "签到过", "今日已"])
-
-    def _format_sign_status(self, results: list, nickname: str = "") -> str:
-        if not results:
-            return "没有绑定游戏"
-        lines = []
-        if nickname:
-            lines.append(f"【{nickname}】")
-        for r in results:
-            if r.success or self._is_signed_today(r):
-                award = ", ".join(r.awards) if getattr(r, "awards", None) else "无奖励"
-                lines.append(f"{r.game} 已签到 ({award})")
-            else:
-                lines.append(f"{r.game} 签到失败: {r.error}")
-        return "\n".join(lines)
+    def _format_sign_status(self, results: list[SignInResult], sender_name: str) -> str:
+        config = self._get_config()
+        return format_sign_report(
+            results,
+            report_date=datetime.now().date(),
+            style=config["sign_message_style"],
+            show_uid=config["show_game_uid"],
+            show_player_name=config["show_player_name"],
+            sender_name=sender_name,
+        )
 
     # ==================== Commands ====================
 
@@ -269,12 +279,12 @@ class SklandPlugin(Star):
                 "umo": event.unified_msg_origin,  # 保存统一会话ID
             }
             for r in results:
-                if r.game == "明日方舟" and self._is_signed_today(r):
+                if r.game == "明日方舟" and r.signed_today:
                     user_data["last_sign"]["arknights"] = datetime.now().strftime("%Y-%m-%d")
-                elif r.game == "终末地" and self._is_signed_today(r):
+                elif r.game == "终末地" and r.signed_today:
                     user_data["last_sign"]["endfield"] = datetime.now().strftime("%Y-%m-%d")
             await self.put_kv_data("users", {**(await self.get_kv_data("users", {})), user_id: user_data})
-            yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, nickname)}")
+            yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, user_name)}")
         except Exception as e:
             logger.error(f"skdlogin失败: {e}")
             yield event.plain_result(f"登录失败: {str(e)}")
@@ -394,9 +404,9 @@ class SklandPlugin(Star):
                     
                     user_data["nickname"] = nickname
                     for r in results:
-                        if r.game == "明日方舟" and self._is_signed_today(r):
+                        if r.game == "明日方舟" and r.signed_today:
                             user_data.setdefault("last_sign", {})["arknights"] = datetime.now().strftime("%Y-%m-%d")
-                        elif r.game == "终末地" and self._is_signed_today(r):
+                        elif r.game == "终末地" and r.signed_today:
                             user_data.setdefault("last_sign", {})["endfield"] = datetime.now().strftime("%Y-%m-%d")
                     
                     users_data[uid] = user_data
@@ -414,8 +424,8 @@ class SklandPlugin(Star):
                 yield event.plain_result("你还未绑定账号，请使用 /skdlogin <token>")
                 return
             try:
-                results, nickname = await self.api.do_full_sign_in(user_data["token"])
-                response = self._format_sign_status(results, nickname)
+                results, _ = await self.api.do_full_sign_in(user_data["token"])
+                response = self._format_sign_status(results, user_name)
                 yield event.plain_result(response)
             except Exception as e:
                 yield event.plain_result(f"查询失败: {str(e)}")

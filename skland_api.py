@@ -94,6 +94,16 @@ class SignInResult:
     channel: str
     awards: list[str] = field(default_factory=list)
     error: str = ""
+    # 游戏内可见的 UID：明日方舟用绑定 uid，终末地用当前角色的 roleId。
+    uid: str = ""
+    server_name: str = ""
+
+    @property
+    def signed_today(self) -> bool:
+        if self.success:
+            return True
+        error = (self.error or "").lower()
+        return any(k in error for k in ("已签到", "请勿重复", "重复签到", "already", "签到过", "今日已"))
 
 
 @dataclass
@@ -124,16 +134,6 @@ class SklandAPI:
         self.max_retries = max_retries
         self._client: httpx.AsyncClient | None = None
         self._did: str | None = None
-
-    def _is_signed_today(self, result: SignInResult) -> bool:
-        """Check if the result indicates already signed today"""
-        if result.success:
-            return True
-        error = result.error.lower() if result.error else ""
-        # Match various "already signed" messages
-        return any(keyword in error for keyword in [
-            "已签到", "请勿重复", "重复签到", "already", "签到过", "今日已"
-        ])
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -466,28 +466,22 @@ class SklandAPI:
         # Log the response for debugging
         logger.info(f"[明日方舟] {binding.nickname} sign-in response: {json.dumps(response, ensure_ascii=False)}")
 
-        if response.get("code") != 0:
-            return SignInResult(
-                success=False,
-                game="明日方舟",
-                nickname=binding.nickname,
-                channel=binding.channel_name,
-                error=response.get("message", "Unknown error"),
-            )
-
-        awards = []
-        for award in response.get("data", {}).get("awards", []):
-            name = award.get("resource", {}).get("name", "Unknown")
-            count = award.get("count", 1)
-            awards.append(f"{name}x{count}")
-
-        return SignInResult(
-            success=True,
+        result = SignInResult(
+            success=response.get("code") == 0,
             game="明日方舟",
             nickname=binding.nickname,
             channel=binding.channel_name,
-            awards=awards,
+            uid=str(binding.uid) if binding.uid is not None else "",
         )
+        if not result.success:
+            result.error = response.get("message") or "未知原因"
+            return result
+
+        for award in response.get("data", {}).get("awards", []):
+            name = award.get("resource", {}).get("name", "Unknown")
+            count = award.get("count", 1)
+            result.awards.append(f"{name} × {count}")
+        return result
 
     async def sign_endfield(self, cred: Credential, binding: UserBinding) -> list[SignInResult]:
         """Sign in for Endfield (multiple roles)"""
@@ -509,9 +503,10 @@ class SklandAPI:
         url = "https://zonai.skland.com/web/v1/game/endfield/attendance"
 
         for role in roles:
-            role_nickname = role.get("nickname", binding.nickname)
+            role_nickname = role.get("nickname") or binding.nickname
             role_id = role.get("roleId", "")
             server_id = role.get("serverId", "")
+            server_name = role.get("serverName") or ""
 
             headers = self._get_signed_headers(url, "POST", "", cred, did)
             headers["Content-Type"] = "application/json"
@@ -526,19 +521,19 @@ class SklandAPI:
             # Log the response for debugging
             logger.info(f"[终末地] {role_nickname} sign-in response: {json.dumps(response, ensure_ascii=False)}")
 
-            if response.get("code") != 0:
-                results.append(
-                    SignInResult(
-                        success=False,
-                        game="终末地",
-                        nickname=role_nickname,
-                        channel=binding.channel_name,
-                        error=response.get("message", "Unknown error"),
-                    )
-                )
+            result = SignInResult(
+                success=response.get("code") == 0,
+                game="终末地",
+                nickname=role_nickname,
+                channel=binding.channel_name,
+                uid=str(role_id) if role_id is not None else "",
+                server_name=server_name,
+            )
+            results.append(result)
+            if not result.success:
+                result.error = response.get("message") or "未知原因"
                 continue
 
-            awards = []
             award_ids = response.get("data", {}).get("awardIds", [])
             resource_map = response.get("data", {}).get("resourceInfoMap", {})
 
@@ -548,17 +543,7 @@ class SklandAPI:
                     info = resource_map[aid]
                     name = info.get("name", "Unknown")
                     count = info.get("count", 1)
-                    awards.append(f"{name}x{count}")
-
-            results.append(
-                SignInResult(
-                    success=True,
-                    game="终末地",
-                    nickname=role_nickname,
-                    channel=binding.channel_name,
-                    awards=awards,
-                )
-            )
+                    result.awards.append(f"{name} × {count}")
 
         return results
 
@@ -607,9 +592,9 @@ class SklandAPI:
             for r in results:
                 if r.game == "明日方舟":
                     # If already signed, message will say so
-                    status["arknights"] = self._is_signed_today(r)
+                    status["arknights"] = r.signed_today
                 elif r.game == "终末地":
-                    status["endfield"] = self._is_signed_today(r)
+                    status["endfield"] = r.signed_today
 
             return status, nickname
         except Exception:
