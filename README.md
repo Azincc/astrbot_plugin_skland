@@ -1,3 +1,5 @@
+<img src="./logo.png" align="right" width="60" height="60" alt="森空岛签到图标">
+
 # AstrBot Plugin - 森空岛签到
 
 [![Build and Release](https://github.com/Azincc/astrbot_plugin_skland/actions/workflows/release.yml/badge.svg)](https://github.com/Azincc/astrbot_plugin_skland/actions/workflows/release.yml)
