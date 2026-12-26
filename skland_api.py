@@ -8,7 +8,6 @@ import gzip
 import hashlib
 import hmac
 import json
-import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -17,8 +16,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-
-logger = logging.getLogger("skland_api")
+from astrbot.api import logger
 from Crypto.Cipher import AES, DES, PKCS1_v1_5
 from Crypto.PublicKey import RSA
 from Crypto.Util.Padding import pad

@@ -35,7 +35,7 @@ from .skland_api import SignInResult, SklandAPI
 PLUGIN_NAME = "astrbot_plugin_skland"
 
 
-@register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.5.1")
+@register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.5.2")
 class SklandPlugin(Star):
     """森空岛签到插件"""
 

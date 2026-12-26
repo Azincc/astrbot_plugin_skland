@@ -6,12 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
-api_module = import_module(f"{ROOT.name}.skland_api")
-format_sign_report = import_module(f"{ROOT.name}.sign_report").format_sign_report
+with patch.dict(sys.modules, {"astrbot.api": SimpleNamespace(logger=Mock())}):
+    api_module = import_module(f"{ROOT.name}.skland_api")
+    format_sign_report = import_module(f"{ROOT.name}.sign_report").format_sign_report
 SignInResult = api_module.SignInResult
 
 
