@@ -1,6 +1,7 @@
 """Offline tests for QR login API and /skdlogin command flow."""
 
 import asyncio
+from copy import deepcopy
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -139,6 +140,32 @@ class QRLoginAPITests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await api.poll_qr_login_token("sid-timeout", timeout=0.02, interval=0.01)
 
+    async def test_cancel_and_timeout_interrupt_inflight_qr_requests(self):
+        for stage in ("GET", "POST"):  # status check, then token exchange
+            for cancelled in (True, False):
+                with self.subTest(stage=stage, cancelled=cancelled):
+                    api = api_module.SklandAPI()
+                    cancel = asyncio.Event()
+                    pending = asyncio.get_running_loop().create_future()
+
+                    async def request(method, *args, **kwargs):
+                        if method != stage:
+                            return {"status": 0, "data": {"scanCode": "code"}}
+                        if cancelled:
+                            cancel.set()
+                        return await pending
+
+                    api._request = request
+                    poll = api.poll_qr_login_token(
+                        "sid", timeout=10 if cancelled else 0.05, cancel_event=cancel
+                    )
+                    if cancelled:
+                        self.assertIsNone(await asyncio.wait_for(poll, timeout=2))
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, "二维码登录超时"):
+                            await asyncio.wait_for(poll, timeout=2)
+                    self.assertTrue(pending.cancelled())
+
     async def test_get_authorization_guards_missing_code(self):
         api = api_module.SklandAPI()
         api.get_device_id = AsyncMock(return_value="did-1")
@@ -153,13 +180,18 @@ class SkdLoginCommandTests(unittest.IsolatedAsyncioTestCase):
         kv: dict = {}
 
         async def get_kv(key, default=None):
-            return kv.get(key, default)
+            return deepcopy(kv.get(key, default))
 
         async def put_kv(key, value):
             kv[key] = value
 
         plugin.get_kv_data = get_kv
         plugin.put_kv_data = put_kv
+        plugin.api.create_qr_login = AsyncMock(
+            return_value=api_module.QRLoginSession("sid-9", "https://scan.example/9")
+        )
+        plugin.api.poll_qr_login_token = AsyncMock(return_value="scanned-token")
+        plugin.api.do_full_sign_in = AsyncMock(return_value=([], "博士"))
         return plugin, kv
 
     async def _collect(self, agen):
@@ -192,10 +224,6 @@ class SkdLoginCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_private_qr_login_sends_qr_with_token_guide_and_binds(self):
         plugin, kv = self._make_plugin()
-        plugin.api.create_qr_login = AsyncMock(
-            return_value=api_module.QRLoginSession("sid-9", "https://scan.example/9")
-        )
-        plugin.api.poll_qr_login_token = AsyncMock(return_value="scanned-token")
         plugin.api.do_full_sign_in = AsyncMock(
             return_value=(
                 [api_module.SignInResult(True, "明日方舟", "博士", "官服", ["龙门币 × 2000"], uid="1002")],
@@ -219,9 +247,6 @@ class SkdLoginCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_token_login_cancels_pending_qr_polling_silently(self):
         plugin, kv = self._make_plugin()
-        plugin.api.create_qr_login = AsyncMock(
-            return_value=api_module.QRLoginSession("sid-pending", "https://scan.example/p")
-        )
         qr_started = asyncio.Event()
 
         async def slow_poll(_scan_id, cancel_event=None, **_kwargs):
@@ -230,24 +255,96 @@ class SkdLoginCommandTests(unittest.IsolatedAsyncioTestCase):
             return None
 
         plugin.api.poll_qr_login_token = slow_poll
-        plugin.api.do_full_sign_in = AsyncMock(
-            return_value=(
-                [api_module.SignInResult(True, "明日方舟", "博士", "官服", uid="1003")],
-                "博士",
-            )
-        )
 
         qr_task = asyncio.create_task(self._collect(plugin.skdlogin(_FakeEvent(user_id="u3"), "")))
-        await qr_started.wait()
+        await asyncio.wait_for(qr_started.wait(), timeout=2)
 
-        token_out = await self._collect(plugin.skdlogin(_FakeEvent(user_id="u3"), "manual-token"))
-        qr_out = await qr_task
+        manual = plugin.skdlogin(_FakeEvent(user_id="u3"), "manual-token")
+        token_out = await asyncio.wait_for(self._collect(manual), timeout=2)
+        qr_out = await asyncio.wait_for(qr_task, timeout=2)
 
         self.assertIn("登录成功！", token_out[-1][1])
         # Old QR session emitted only the initial QR prompt and exited silently once cancelled
         self.assertEqual(len(qr_out), 1)
         self.assertEqual(qr_out[0][0], "chain_result")
         self.assertEqual(kv["users"]["u3"]["token"], "manual-token")
+
+    async def test_cancel_during_sign_in_prevents_stale_binding_and_reply(self):
+        for logout in (True, False):
+            with self.subTest(logout=logout):
+                plugin, kv = self._make_plugin()
+                event = _FakeEvent()
+                kv["users"] = {"u1": {"token": "original"}}
+                started, resume = asyncio.Event(), asyncio.Event()
+
+                async def sign(token):
+                    if token == "scanned-token":
+                        started.set()
+                        await resume.wait()
+                    return [], "博士"
+
+                plugin.api.do_full_sign_in = sign
+                task = asyncio.create_task(self._collect(plugin.skdlogin(event)))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    command = plugin.skdlogout(event) if logout else plugin.skdlogin(event, "manual")
+                    await asyncio.wait_for(self._collect(command), timeout=2)
+                finally:
+                    resume.set()
+                out = await asyncio.wait_for(task, timeout=2)
+                self.assertEqual(len(out), 2)  # QR and confirmation only
+                if logout:
+                    self.assertNotIn("u1", kv["users"])
+                else:
+                    self.assertEqual(kv["users"]["u1"]["token"], "manual")
+
+    async def test_qr_login_rechecks_capacity_after_waiting_for_scan(self):
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                plugin, kv = self._make_plugin()
+                plugin.config["max_users"] = 1
+                qr = plugin.skdlogin(_FakeEvent(user_id="A"))
+                self.assertEqual((await anext(qr))[0], "chain_result")
+                if confirmed:
+                    self.assertIn("扫码确认成功", (await anext(qr))[1])
+                manual = plugin.skdlogin(_FakeEvent(user_id="B"), "manual")
+                await asyncio.wait_for(self._collect(manual), timeout=2)
+                out = await self._collect(qr)
+                self.assertIn("最大用户数", out[-1][1])
+                self.assertEqual(set(kv["users"]), {"B"})
+
+    async def test_auto_sign_does_not_restore_logged_out_binding(self):
+        plugin, kv = self._make_plugin()
+        plugin.config.update(auto_sign_enabled=True, auto_sign_delay=0)
+        kv["users"] = {"u1": {"token": "original"}}
+
+        async def sign(token):
+            await self._collect(plugin.skdlogout(_FakeEvent()))
+            return [], "博士"
+
+        plugin.api.do_full_sign_in = sign
+        plugin._send_private_message = AsyncMock()
+        await asyncio.wait_for(plugin._auto_sign_all_users(), timeout=2)
+        self.assertEqual(kv["users"], {})
+        plugin._send_private_message.assert_not_awaited()
+
+    async def test_cancel_during_qr_creation_hides_stale_code_and_error(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                plugin, kv = self._make_plugin()
+                event = _FakeEvent()
+
+                async def create():
+                    await self._collect(plugin.skdlogin(event, "manual"))
+                    if failed:
+                        raise RuntimeError("网络错误")
+                    return api_module.QRLoginSession("old", "https://scan.example/old")
+
+                plugin.api.create_qr_login = create
+                out = await asyncio.wait_for(self._collect(plugin.skdlogin(event)), timeout=2)
+                self.assertEqual(out, [])
+                plugin.api.poll_qr_login_token.assert_not_awaited()
+                self.assertEqual(kv["users"]["u1"]["token"], "manual")
 
     async def test_qr_create_failure_falls_back_to_token_guide(self):
         plugin, _ = self._make_plugin()

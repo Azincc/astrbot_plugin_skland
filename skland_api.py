@@ -239,16 +239,39 @@ class SklandAPI:
     async def poll_qr_login_token(
         self,
         scan_id: str,
-        timeout: int = 120,
+        timeout: float = 120,
         interval: float = 2.0,
         cancel_event: asyncio.Event | None = None,
     ) -> str | None:
         """Poll QR login status until confirmed and return account token, or None if cancelled."""
-        deadline = time.monotonic() + timeout
-        headers = self._get_qr_login_headers()
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if timeout <= 0:
+            raise TimeoutError("二维码登录超时，请重新发送 /skdlogin")
 
-        while time.monotonic() < deadline:
-            if cancel_event and cancel_event.is_set():
+        # Apply one deadline to all status requests, retries, sleeps and the token exchange.
+        poll = asyncio.create_task(self._poll_qr_login(scan_id, interval, cancel_event))
+        tasks: list[asyncio.Task] = [poll]
+        if cancel_event is not None:
+            tasks.append(asyncio.create_task(cancel_event.wait()))
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if poll not in done:
+                raise TimeoutError("二维码登录超时，请重新发送 /skdlogin")
+            return poll.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _poll_qr_login(
+        self, scan_id: str, interval: float, cancel_event: asyncio.Event | None
+    ) -> str | None:
+        headers = self._get_qr_login_headers()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
                 return None
 
             response = await self._request(
@@ -257,7 +280,7 @@ class SklandAPI:
                 headers=headers,
             )
 
-            if cancel_event and cancel_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
                 return None
 
             status = response.get("status")
@@ -270,18 +293,7 @@ class SklandAPI:
                 return await self._get_token_by_scan_code(scan_code)
 
             if status in (100, 101):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                wait_seconds = min(interval, remaining)
-                if cancel_event is not None:
-                    try:
-                        await asyncio.wait_for(cancel_event.wait(), timeout=wait_seconds)
-                        return None
-                    except asyncio.TimeoutError:
-                        pass
-                else:
-                    await self._sleep(wait_seconds)
+                await self._sleep(interval)
                 continue
 
             if status in (3, 4):
@@ -291,8 +303,6 @@ class SklandAPI:
                 f"Unexpected QR login status: status={status}, msg={response.get('msg')}"
             )
             raise Exception(f"扫码登录状态异常: {status}")
-
-        raise TimeoutError("二维码登录超时，请重新发送 /skdlogin")
 
     # ==================== Device ID Generation ====================
 

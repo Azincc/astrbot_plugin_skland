@@ -35,6 +35,10 @@ from .skland_api import SignInResult, SklandAPI
 PLUGIN_NAME = "astrbot_plugin_skland"
 
 
+class UserLimitReached(Exception):
+    """当前没有可用的绑定名额。"""
+
+
 @register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.5.2")
 class SklandPlugin(Star):
     """森空岛签到插件"""
@@ -44,7 +48,9 @@ class SklandPlugin(Star):
         self.config = config
         self.api = SklandAPI(max_retries=3)
         self.scheduler = AsyncIOScheduler()
-        self._qr_cancel_events: dict[str, asyncio.Event] = {}
+        # 所有账号共用一个 KV 键，只在读写绑定和切换登录会话时加锁。
+        self._users_lock = asyncio.Lock()
+        self._login_cancel_events: dict[str, asyncio.Event] = {}
         self._init_config()
 
     def _init_config(self):
@@ -123,9 +129,9 @@ class SklandPlugin(Star):
 
     async def terminate(self):
         """插件卸载"""
-        for cancel_event in self._qr_cancel_events.values():
+        for cancel_event in self._login_cancel_events.values():
             cancel_event.set()
-        self._qr_cancel_events.clear()
+        self._login_cancel_events.clear()
         if self.scheduler.running:
             self.scheduler.shutdown()
         await self.api.close()
@@ -166,7 +172,7 @@ class SklandPlugin(Star):
         # 自动签到的最大随机延时时间
         max_delay = config.get("auto_sign_delay", 10)
 
-        for user_id, user_data in users.items():
+        for user_id, user_data in list(users.items()):
             # 随机延时的核心代码
             if max_delay > 0:
                 delay = random.uniform(0, max_delay)
@@ -180,24 +186,19 @@ class SklandPlugin(Star):
                 token = user_data["token"]
                 results, nickname = await self.api.do_full_sign_in(token)
 
-                # 更新签到状态
-                for r in results:
-                    if r.game == "明日方舟" and r.signed_today:
-                        user_data.setdefault("last_sign", {})["arknights"] = datetime.now().strftime("%Y-%m-%d")
-                    elif r.game == "终末地" and r.signed_today:
-                        user_data.setdefault("last_sign", {})["endfield"] = datetime.now().strftime("%Y-%m-%d")
+                current = await self._save_sign_status(user_id, user_data, results)
+                if current is None:
+                    continue
 
                 # 构建消息
-                message = self._format_sign_status(results, user_data.get("last_username", ""))
-                await self._send_private_message(user_id, user_data, message)
-                users[user_id] = user_data
+                message = self._format_sign_status(results, current.get("last_username", ""))
+                await self._send_private_message(user_id, current, message)
                 logger.info(f"用户 {user_id} ({nickname}) 自动签到完成")
             except Exception as e:
                 logger.error(f"用户 {user_id} 自动签到失败: {e}")
                 message = f"⚠️ 自动签到失败\n错误: {str(e)}\n请使用 /skdlogin 重新登录"
                 await self._send_private_message(user_id, user_data, message)
 
-        await self.put_kv_data("users", users)
         logger.info("自动签到执行完毕")
 
     async def _send_private_message(self, user_id: str, user_data: dict, message: str):
@@ -227,9 +228,49 @@ class SklandPlugin(Star):
             sender_name=sender_name,
         )
 
-    def _cancel_pending_qr_login(self, user_id: str) -> None:
-        """取消该用户正在进行的旧扫码会话"""
-        pending = self._qr_cancel_events.pop(user_id, None)
+    @staticmethod
+    def _sign_dates(results: list[SignInResult]) -> dict[str, str]:
+        games = {"明日方舟": "arknights", "终末地": "endfield"}
+        today = datetime.now().strftime("%Y-%m-%d")
+        return {games[r.game]: today for r in results if r.game in games and r.signed_today}
+
+    async def _save_sign_status(
+        self,
+        user_id: str,
+        binding: dict,
+        results: list[SignInResult],
+        *,
+        nickname: str | None = None,
+        sender_name: str | None = None,
+    ) -> dict | None:
+        """只更新原绑定的签到信息，避免旧的签到结果恢复或覆盖已变更的账号。"""
+        async with self._users_lock:
+            users = await self.get_kv_data("users", {})
+            current = users.get(user_id)
+            if (
+                not current
+                or current.get("token") != binding.get("token")
+                or current.get("bound_at") != binding.get("bound_at")
+            ):
+                return None
+            current.setdefault("last_sign", {}).update(self._sign_dates(results))
+            if nickname is not None:
+                current["nickname"] = nickname
+            if sender_name is not None:
+                current["last_username"] = sender_name
+            await self.put_kv_data("users", users)
+            return current
+
+    async def _get_users_for_login(self, user_id: str) -> dict:
+        users = await self.get_kv_data("users", {})
+        max_users = self._get_config()["max_users"]
+        if user_id not in users and max_users > 0 and len(users) >= max_users:
+            raise UserLimitReached(f"❌ 绑定失败：已达到最大用户数限制（{max_users}个）\n请联系管理员调整配置")
+        return users
+
+    def _cancel_pending_login(self, user_id: str) -> None:
+        """同一用户仅保留最新一次登录。"""
+        pending = self._login_cancel_events.pop(user_id, None)
         if pending is not None:
             pending.set()
 
@@ -269,23 +310,26 @@ class SklandPlugin(Star):
         user_id: str,
         user_name: str,
         token: str,
-    ) -> list[SignInResult]:
+        cancel_event: asyncio.Event,
+    ) -> list[SignInResult] | None:
         results, nickname = await self.api.do_full_sign_in(token)
         user_data = {
             "token": token,
             "nickname": nickname,
             "last_username": user_name,
-            "last_sign": {},
+            "last_sign": self._sign_dates(results),
             "bound_at": datetime.now().isoformat(),
             "platform_name": event.get_platform_name(),
             "umo": event.unified_msg_origin,  # 保存统一会话ID
         }
-        for r in results:
-            if r.game == "明日方舟" and r.signed_today:
-                user_data["last_sign"]["arknights"] = datetime.now().strftime("%Y-%m-%d")
-            elif r.game == "终末地" and r.signed_today:
-                user_data["last_sign"]["endfield"] = datetime.now().strftime("%Y-%m-%d")
-        await self.put_kv_data("users", {**(await self.get_kv_data("users", {})), user_id: user_data})
+        async with self._users_lock:
+            if cancel_event.is_set():
+                return None
+            # 扫码、签到期间其他用户可能已用完名额，复查和写入必须在同一把锁内。
+            users = await self._get_users_for_login(user_id)
+            if cancel_event.is_set():
+                return None
+            await self.put_kv_data("users", {**users, user_id: user_data})
         return results
 
     # ==================== Commands ====================
@@ -310,78 +354,74 @@ class SklandPlugin(Star):
             yield event.plain_result(" 请在私聊中使用此命令登录\n为保护隐私，请将发送在群内的登录消息撤回")
             return
         
-        config = self._get_config()
-        
         user_id = event.get_sender_id()
-        users = await self.get_kv_data("users", {})
-        max_users = config.get("max_users", 10)
-        
-        if user_id not in users and max_users > 0 and len(users) >= max_users:
-            yield event.plain_result(f"❌ 绑定失败：已达到最大用户数限制（{max_users}个）\n请联系管理员调整配置")
-            return
-        
         token = token.strip()
-        self._cancel_pending_qr_login(user_id)
-
-        if not token:
-            cancel_event = asyncio.Event()
-            self._qr_cancel_events[user_id] = cancel_event
-            try:
-                session = await self.api.create_qr_login()
-                qr_png = self._build_qr_png(session.scan_url)
-            except Exception as e:
-                if self._qr_cancel_events.get(user_id) is cancel_event:
-                    del self._qr_cancel_events[user_id]
-                logger.error(f"生成登录二维码失败: {e}")
-                yield event.plain_result(
-                    f"生成登录二维码失败（{str(e)}），你也可以先获取token登录，方法如下:\n"
-                    f"{self._token_login_guide()}"
-                )
+        cancel_event = asyncio.Event()
+        try:
+            async with self._users_lock:
+                self._cancel_pending_login(user_id)
+                self._login_cancel_events[user_id] = cancel_event
+            await self._get_users_for_login(user_id)
+            if cancel_event.is_set():
                 return
 
-            yield event.chain_result(
-                [
-                    Comp.Plain("请本人使用森空岛、明日方舟或终末地 App 扫码确认登录，二维码约 2 分钟内有效。\n"),
-                    Comp.Image.fromBytes(qr_png),
-                    Comp.Plain(
-                        "\n也可以直接获取token登录，方法如下:\n"
-                        f"{self._token_login_guide()}"
-                    ),
-                ]
-            )
-
-            try:
-                scanned_token = await self.api.poll_qr_login_token(
-                    session.scan_id,
-                    cancel_event=cancel_event,
-                )
-                if scanned_token is None or cancel_event.is_set():
+            if not token:
+                try:
+                    session = await self.api.create_qr_login()
+                    if cancel_event.is_set():
+                        return
+                    qr_png = self._build_qr_png(session.scan_url)
+                    prompt = event.chain_result([
+                        Comp.Plain("请本人使用森空岛、明日方舟或终末地 App 扫码确认登录，二维码约 2 分钟内有效。\n"),
+                        Comp.Image.fromBytes(qr_png),
+                        Comp.Plain(f"\n也可以直接获取token登录，方法如下:\n{self._token_login_guide()}"),
+                    ])
+                except Exception as e:
+                    if not cancel_event.is_set():
+                        logger.error(f"生成登录二维码失败: {e}")
+                        yield event.plain_result(
+                            f"生成登录二维码失败（{e}），你也可以先获取token登录，方法如下:\n"
+                            f"{self._token_login_guide()}"
+                        )
                     return
 
-                yield event.plain_result("扫码确认成功，正在登录并签到，请稍候...")
-                results = await self._bind_and_sign_in(event, user_id, user_name, scanned_token)
-                yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, user_name)}")
-            except TimeoutError:
-                if not cancel_event.is_set():
-                    yield event.plain_result(
-                        "二维码登录超时，请重新发送 /skdlogin 获取新二维码，或直接发送 /skdlogin <content> 登录"
-                    )
-            except Exception as e:
-                if not cancel_event.is_set():
-                    logger.error(f"skdlogin扫码登录失败: {e}")
-                    yield event.plain_result(f"登录失败: {str(e)}")
-            finally:
-                if self._qr_cancel_events.get(user_id) is cancel_event:
-                    del self._qr_cancel_events[user_id]
-            return
+                yield prompt
+                if cancel_event.is_set():
+                    return
+                try:
+                    token = await self.api.poll_qr_login_token(session.scan_id, cancel_event=cancel_event)
+                except TimeoutError:
+                    if not cancel_event.is_set():
+                        yield event.plain_result(
+                            "二维码登录超时，请重新发送 /skdlogin 获取新二维码，或直接发送 /skdlogin <content> 登录"
+                        )
+                    return
+                if token is None or cancel_event.is_set():
+                    return
 
-        yield event.plain_result("正在登录并签到，请稍候...")
-        try:
-            results = await self._bind_and_sign_in(event, user_id, user_name, token)
-            yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, user_name)}")
+                # 等待扫码时名额可能已满，避免再发起一次无效的签到。
+                await self._get_users_for_login(user_id)
+                if cancel_event.is_set():
+                    return
+                yield event.plain_result("扫码确认成功，正在登录并签到，请稍候...")
+            else:
+                yield event.plain_result("正在登录并签到，请稍候...")
+
+            if cancel_event.is_set():
+                return
+            results = await self._bind_and_sign_in(event, user_id, user_name, token, cancel_event)
+            if results is not None and not cancel_event.is_set():
+                yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, user_name)}")
+        except UserLimitReached as e:
+            if not cancel_event.is_set():
+                yield event.plain_result(str(e))
         except Exception as e:
-            logger.error(f"skdlogin失败: {e}")
-            yield event.plain_result(f"登录失败: {str(e)}")
+            if not cancel_event.is_set():
+                logger.error(f"skdlogin失败: {e}")
+                yield event.plain_result(f"登录失败: {e}")
+        finally:
+            if self._login_cancel_events.get(user_id) is cancel_event:
+                del self._login_cancel_events[user_id]
 
     # @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
     @filter.command("skdlogout")
@@ -393,14 +433,14 @@ class SklandPlugin(Star):
             return
         
         user_id = event.get_sender_id()
-        self._cancel_pending_qr_login(user_id)
-        users = await self.get_kv_data("users", {})
-        if user_id in users:
-            del users[user_id]
-            await self.put_kv_data("users", users)
-            yield event.plain_result("已退出登录并清除绑定信息")
-        else:
-            yield event.plain_result("您尚未绑定森空岛账号")
+        async with self._users_lock:
+            self._cancel_pending_login(user_id)
+            users = await self.get_kv_data("users", {})
+            was_bound = user_id in users
+            if was_bound:
+                del users[user_id]
+                await self.put_kv_data("users", users)
+        yield event.plain_result("已退出登录并清除绑定信息" if was_bound else "您尚未绑定森空岛账号")
 
     @filter.command("skdusers")
     async def skdusers(self, event: AstrMessageEvent):
@@ -487,31 +527,21 @@ class SklandPlugin(Star):
                 try:
                     results, nickname = await self.api.do_full_sign_in(user_data["token"])
                     
-                    # 滚动更新昵称，每次将发送者昵称更新到用户数据中，确保昵称是最新的
-                    if user_id in str(users_data.get("umo")):
-                        # 当用户名不一致则更新
-                        if user_name != user_data.get("last_username"):
-                            await self.put_kv_data("users", {**(await self.get_kv_data("users", {})), user_id: {"last_username": nickname}})
-                    
-                    # 如果配置不显示玩家名称，或者昵称获取为空，则使用QQ昵称显示
-                    if nickname == None or nickname.strip() == "" or not self.config.get("show_player_name", True):
-                        nickname = user_data.get("last_username").strip() or "(未知)"
-                    
-                    user_data["nickname"] = nickname
-                    for r in results:
-                        if r.game == "明日方舟" and r.signed_today:
-                            user_data.setdefault("last_sign", {})["arknights"] = datetime.now().strftime("%Y-%m-%d")
-                        elif r.game == "终末地" and r.signed_today:
-                            user_data.setdefault("last_sign", {})["endfield"] = datetime.now().strftime("%Y-%m-%d")
-                    
-                    users_data[uid] = user_data
-                    
+                    user_data = await self._save_sign_status(
+                        uid, user_data, results,
+                        nickname=nickname,
+                        sender_name=user_name if uid == user_id else None,
+                    )
+                    if user_data is None:
+                        continue
+                    if not nickname or not nickname.strip() or not self.config.get("show_player_name", True):
+                        nickname = (user_data.get("last_username") or "").strip() or "(未知)"
+
                     ak_icon = "✅" if user_data.get("last_sign", {}).get("arknights") else "❌"
                     ef_icon = "✅" if user_data.get("last_sign", {}).get("endfield") else "❌"
                     message_lines.append(f" {ak_icon} | {ef_icon} | {nickname}")
-                except:
+                except Exception:
                     message_lines.append(" ⚠️ | ⚠️ | (Error)")
-            await self.put_kv_data("users", users_data)
             yield event.plain_result("\n".join(message_lines))
         else: # 私聊模式
             user_data = users_data.get(user_id)
