@@ -4,7 +4,7 @@ AstrBot Plugin - 森空岛签到 (Skland Sign-In)
 Commands:
 - skd (group): Show sign-in status for all bound users in the group
 - skd (private): Show user's own sign-in status
-- skdlogin (private): Login with token and immediately sign in
+- skdlogin (private): Login with QR code or token and immediately sign in
 - skdlogout (private): Logout and remove token
 - skdusers (all): Show users and stats 
 
@@ -44,6 +44,7 @@ class SklandPlugin(Star):
         self.config = config
         self.api = SklandAPI(max_retries=3)
         self.scheduler = AsyncIOScheduler()
+        self._qr_cancel_events: dict[str, asyncio.Event] = {}
         self._init_config()
 
     def _init_config(self):
@@ -122,6 +123,9 @@ class SklandPlugin(Star):
 
     async def terminate(self):
         """插件卸载"""
+        for cancel_event in self._qr_cancel_events.values():
+            cancel_event.set()
+        self._qr_cancel_events.clear()
         if self.scheduler.running:
             self.scheduler.shutdown()
         await self.api.close()
@@ -223,6 +227,67 @@ class SklandPlugin(Star):
             sender_name=sender_name,
         )
 
+    def _cancel_pending_qr_login(self, user_id: str) -> None:
+        """取消该用户正在进行的旧扫码会话"""
+        pending = self._qr_cancel_events.pop(user_id, None)
+        if pending is not None:
+            pending.set()
+
+    def _build_qr_png(self, content: str) -> bytes:
+        """在内存中生成登录二维码 PNG 字节"""
+        from io import BytesIO
+
+        import qrcode
+
+        qr = qrcode.QRCode(
+            version=1,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=10,
+            border=2,
+        )
+        qr.add_data(content)
+        qr.make(fit=True)
+
+        image = qr.make_image(fill_color="black", back_color="white")
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def _token_login_guide(self) -> str:
+        return (
+            "1. 登录 鹰角网络通行证 后，打开 (https://web-api.hypergryph.com/account/info/hg) 记下 content 字段的值（推荐）。\n"
+            "   或者登录 森空岛网页版 (https://www.skland.com/) 后，\n"
+            "   打开 (https://web-api.skland.com/account/info/hg) 记下 content 字段的值。\n"
+            "   请复制类似这样的段落，content字段示例：N6QKb2C3d4A1b2C3d4，如果其中包含符号也一起复制\n"
+            "2. 使用方法:\n"
+            "   /skdlogin <content>"
+        )
+
+    async def _bind_and_sign_in(
+        self,
+        event: AstrMessageEvent,
+        user_id: str,
+        user_name: str,
+        token: str,
+    ) -> list[SignInResult]:
+        results, nickname = await self.api.do_full_sign_in(token)
+        user_data = {
+            "token": token,
+            "nickname": nickname,
+            "last_username": user_name,
+            "last_sign": {},
+            "bound_at": datetime.now().isoformat(),
+            "platform_name": event.get_platform_name(),
+            "umo": event.unified_msg_origin,  # 保存统一会话ID
+        }
+        for r in results:
+            if r.game == "明日方舟" and r.signed_today:
+                user_data["last_sign"]["arknights"] = datetime.now().strftime("%Y-%m-%d")
+            elif r.game == "终末地" and r.signed_today:
+                user_data["last_sign"]["endfield"] = datetime.now().strftime("%Y-%m-%d")
+        await self.put_kv_data("users", {**(await self.get_kv_data("users", {})), user_id: user_data})
+        return results
+
     # ==================== Commands ====================
 
     @filter.command("skdhelp")
@@ -230,7 +295,7 @@ class SklandPlugin(Star):
         """森空岛签到插件帮助"""
         yield event.plain_result(
             "森空岛签到插件帮助\n"
-            "1. 私聊机器人发送/skdlogin <token> 登录并签到\n"
+            "1. 私聊机器人发送 /skdlogin 扫码登录，或发送 /skdlogin <token> 登录并签到\n"
             "2. 私聊机器人发送/skdlogout 登出\n"
             "3. /skd 查看签到状态"
         )
@@ -256,34 +321,63 @@ class SklandPlugin(Star):
             return
         
         token = token.strip()
+        self._cancel_pending_qr_login(user_id)
+
         if not token:
-            yield event.plain_result(
-                "请先获取token，方法如下:\n"
-                "1. 登录 鹰角网络通行证 后，打开 (https://web-api.hypergryph.com/account/info/hg) 记下 content 字段的值（推荐）。\n"
-                "   或者登录 森空岛网页版 (https://www.skland.com/) 后，\n"
-                "   打开 (https://web-api.skland.com/account/info/hg) 记下 content 字段的值。\n"
-                "   请复制类似这样的段落，content字段示例：N6QKb2C3d4A1b2C3d4，如果其中包含符号也一起复制\n"
-                "2. 使用方法:\n"
-                "   /skdlogin <content>")
+            cancel_event = asyncio.Event()
+            self._qr_cancel_events[user_id] = cancel_event
+            try:
+                session = await self.api.create_qr_login()
+                qr_png = self._build_qr_png(session.scan_url)
+            except Exception as e:
+                if self._qr_cancel_events.get(user_id) is cancel_event:
+                    del self._qr_cancel_events[user_id]
+                logger.error(f"生成登录二维码失败: {e}")
+                yield event.plain_result(
+                    f"生成登录二维码失败（{str(e)}），你也可以先获取token登录，方法如下:\n"
+                    f"{self._token_login_guide()}"
+                )
+                return
+
+            yield event.chain_result(
+                [
+                    Comp.Plain("请本人使用森空岛、明日方舟或终末地 App 扫码确认登录，二维码约 2 分钟内有效。\n"),
+                    Comp.Image.fromBytes(qr_png),
+                    Comp.Plain(
+                        "\n也可以直接获取token登录，方法如下:\n"
+                        f"{self._token_login_guide()}"
+                    ),
+                ]
+            )
+
+            try:
+                scanned_token = await self.api.poll_qr_login_token(
+                    session.scan_id,
+                    cancel_event=cancel_event,
+                )
+                if scanned_token is None or cancel_event.is_set():
+                    return
+
+                yield event.plain_result("扫码确认成功，正在登录并签到，请稍候...")
+                results = await self._bind_and_sign_in(event, user_id, user_name, scanned_token)
+                yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, user_name)}")
+            except TimeoutError:
+                if not cancel_event.is_set():
+                    yield event.plain_result(
+                        "二维码登录超时，请重新发送 /skdlogin 获取新二维码，或直接发送 /skdlogin <content> 登录"
+                    )
+            except Exception as e:
+                if not cancel_event.is_set():
+                    logger.error(f"skdlogin扫码登录失败: {e}")
+                    yield event.plain_result(f"登录失败: {str(e)}")
+            finally:
+                if self._qr_cancel_events.get(user_id) is cancel_event:
+                    del self._qr_cancel_events[user_id]
             return
+
         yield event.plain_result("正在登录并签到，请稍候...")
         try:
-            results, nickname = await self.api.do_full_sign_in(token)
-            user_data = {
-                "token": token,
-                "nickname": nickname,
-                "last_username": user_name,
-                "last_sign": {},
-                "bound_at": datetime.now().isoformat(),
-                "platform_name": event.get_platform_name(),
-                "umo": event.unified_msg_origin,  # 保存统一会话ID
-            }
-            for r in results:
-                if r.game == "明日方舟" and r.signed_today:
-                    user_data["last_sign"]["arknights"] = datetime.now().strftime("%Y-%m-%d")
-                elif r.game == "终末地" and r.signed_today:
-                    user_data["last_sign"]["endfield"] = datetime.now().strftime("%Y-%m-%d")
-            await self.put_kv_data("users", {**(await self.get_kv_data("users", {})), user_id: user_data})
+            results = await self._bind_and_sign_in(event, user_id, user_name, token)
             yield event.plain_result(f"登录成功！\n{self._format_sign_status(results, user_name)}")
         except Exception as e:
             logger.error(f"skdlogin失败: {e}")
@@ -299,6 +393,7 @@ class SklandPlugin(Star):
             return
         
         user_id = event.get_sender_id()
+        self._cancel_pending_qr_login(user_id)
         users = await self.get_kv_data("users", {})
         if user_id in users:
             del users[user_id]
@@ -421,7 +516,7 @@ class SklandPlugin(Star):
         else: # 私聊模式
             user_data = users_data.get(user_id)
             if not user_data:
-                yield event.plain_result("你还未绑定账号，请使用 /skdlogin <token>")
+                yield event.plain_result("你还未绑定账号，请使用 /skdlogin 扫码登录，或发送 /skdlogin <token>")
                 return
             try:
                 results, _ = await self.api.do_full_sign_in(user_data["token"])
