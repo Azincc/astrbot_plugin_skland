@@ -39,7 +39,7 @@ class UserLimitReached(Exception):
     """当前没有可用的绑定名额。"""
 
 
-@register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.5.2")
+@register(PLUGIN_NAME, "AstrBot", "森空岛自动签到插件", "1.6.0")
 class SklandPlugin(Star):
     """森空岛签到插件"""
 
