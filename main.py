@@ -341,12 +341,12 @@ class SklandPlugin(Star):
 
             yield event.chain_result(
                 [
+                    Comp.Plain("请本人使用森空岛、明日方舟或终末地 App 扫码确认登录，二维码约 2 分钟内有效。\n"),
+                    Comp.Image.fromBytes(qr_png),
                     Comp.Plain(
-                        "请本人使用森空岛、明日方舟或终末地 App 扫码确认登录，二维码约 2 分钟内有效。\n\n"
-                        "也可以直接获取token登录，方法如下:\n"
+                        "\n也可以直接获取token登录，方法如下:\n"
                         f"{self._token_login_guide()}"
                     ),
-                    Comp.Image.fromBytes(qr_png),
                 ]
             )
 

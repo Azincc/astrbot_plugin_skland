@@ -205,12 +205,12 @@ class SkdLoginCommandTests(unittest.IsolatedAsyncioTestCase):
 
         out = await self._collect(plugin.skdlogin(_FakeEvent(user_id="u2"), ""))
         self.assertEqual(out[0][0], "chain_result")
-        plain_part, image_part = out[0][1]
-        self.assertIn("森空岛", plain_part[1])
-        self.assertIn("2 分钟", plain_part[1])
-        self.assertIn("/skdlogin <content>", plain_part[1])
+        qr_plain, image_part, token_plain = out[0][1]
+        self.assertIn("森空岛", qr_plain[1])
+        self.assertIn("2 分钟", qr_plain[1])
         self.assertEqual(image_part[0], "image")
         self.assertTrue(image_part[1].startswith(b"\x89PNG"))
+        self.assertIn("/skdlogin <content>", token_plain[1])
 
         self.assertIn("扫码确认成功", out[1][1])
         self.assertIn("登录成功！", out[2][1])
